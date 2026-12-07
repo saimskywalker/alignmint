@@ -238,6 +238,117 @@ t_json_aab_compressed() {
   assert_out '"findings":[{"id":"bundle-config-unversioned","severity":"error"' || return 1
 }
 
+# ------------------------------------------------- hostile and unusual input
+
+# Info-ZIP unzip on Linux recreates a symbolic link stored in the archive, so
+# objdump measured whatever file on the machine the link pointed at and the
+# run could PASS on /bin/sh. The macOS unzip refuses the link, which gave a 2
+# for the wrong reason; the message is what tells the two apart.
+t_symlinked_library_is_two_not_pass() {
+  run_tool "${FIXTURES}/symlink-lib.apk"
+  assert_rc 2 || return 1
+  assert_out "stores a native library path as a symbolic link: lib/arm64-v8a/libexample.so" || return 1
+  assert_not_out "PASS" || return 1
+  run_tool_split --format json "${FIXTURES}/symlink-lib.apk"
+  assert_rc 2 || return 1
+  assert_json_object || return 1
+  assert_out '"findings":[{"id":"archive-symlink","severity":"error"' || return 1
+}
+
+# GitHub Actions runs a log line that starts with "::" (after spaces) as a
+# workflow command. Module and ABI names start lines of the text report and
+# come from the artifact.
+assert_no_workflow_command() {
+  if printf '%s\n%s\n' "${OUT}" "${ERR}" | grep -qE '^[[:space:]]*::'; then
+    fail "a line of the report starts with '::', which GitHub Actions would run"
+    return 1
+  fi
+  return 0
+}
+
+t_names_cannot_inject_workflow_commands() {
+  run_tool "${FIXTURES}/workflow-command-names.apk"
+  assert_rc 0 || return 1
+  assert_no_workflow_command || return 1
+  assert_out "forged.so" || return 1
+  assert_out "[SKIP] 32-bit, exempt (1 libs)" || return 1
+  run_tool "${FIXTURES}/workflow-command-module.aab"
+  assert_rc 0 || return 1
+  assert_no_workflow_command || return 1
+  assert_out "/lib/arm64-v8a/libfeature.so" || return 1
+  # JSON carries the names exactly; the object is one line starting with {.
+  run_tool_split --format json "${FIXTURES}/workflow-command-names.apk"
+  assert_rc 0 || return 1
+  assert_json_object || return 1
+  assert_out '"name":"::warning::forged.so"' || return 1
+  assert_no_workflow_command || return 1
+}
+
+# Tool paths under the home directory are printed with "~", so a report
+# pasted into an issue does not carry the user name.
+t_home_directory_is_shown_as_tilde() {
+  local home="${TMPROOT}/tilde-home"
+  local sdk="${home}/Library/Android/sdk"
+  mkdir -p "${sdk}/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin" \
+           "${sdk}/build-tools/36.1.0"
+  ln -sf "${STUBS}/llvm-objdump" "${sdk}/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump"
+  ln -sf "${STUBS}/zipalign" "${sdk}/build-tools/36.1.0/zipalign"
+  TEST_PATH="${BARE_PATH}"
+  TEST_ENV="HOME=${home}"
+  run_tool "${FIXTURES}/sample.apk"
+  assert_rc 0 || return 1
+  assert_out "==> objdump  : ~/Library/Android/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump" || return 1
+  assert_out "==> archive  : ~/Library/Android/sdk/build-tools/36.1.0/zipalign (zipalign)" || return 1
+  assert_not_out "${home}" || return 1
+  run_tool_split --format json "${FIXTURES}/sample.apk"
+  assert_rc 0 || return 1
+  assert_json_object || return 1
+  assert_out '"tools":{"objdump":"~/Library/Android/sdk/ndk/28.2.13676358/' || return 1
+  assert_not_out "${home}" || return 1
+}
+
+# With HOME unset, finding the default SDK directories stopped the script on
+# an unbound variable, exit 1: "not aligned" about an artifact never read.
+t_unset_home_is_not_a_failure() {
+  OUT="$(env -i "PATH=${FULL_PATH}" "${TOOL}" "${FIXTURES}/sample.apk" 2>&1)"
+  RC=$?
+  assert_rc 0 || return 1
+  assert_out "PASS" || return 1
+}
+
+# A command that fails where the script does not expect it (here mktemp, as
+# with a full or read-only TMPDIR) used to end the run with its own status,
+# 1, and no JSON.
+t_unexpected_failure_is_two_not_one() {
+  mkdir -p "${TMPROOT}/failing-mktemp"
+  printf '#!/bin/sh\necho "mktemp: forced failure" >&2\nexit 1\n' > "${TMPROOT}/failing-mktemp/mktemp"
+  chmod +x "${TMPROOT}/failing-mktemp/mktemp"
+  TEST_PATH="${TMPROOT}/failing-mktemp:${FULL_PATH}"
+  run_tool "${FIXTURES}/sample.apk"
+  assert_rc 2 || return 1
+  assert_out "CANNOT VERIFY — a command failed unexpectedly (exit 1)" || return 1
+  assert_out "mktemp" || return 1
+  assert_not_out "PASS" || return 1
+  run_tool_split --format json "${FIXTURES}/sample.apk"
+  assert_rc 2 || return 1
+  assert_json_object || return 1
+  assert_out '"findings":[{"id":"unexpected-failure","severity":"error"' || return 1
+  assert_out '"verdict":"unverified"' || return 1
+}
+
+# After --, a file name may start with "-". unzip read it as an option, so the
+# artifact was never opened.
+t_artifact_name_starting_with_dash_is_read() {
+  mkdir -p "${TMPROOT}/dash"
+  cp "${FIXTURES}/sample.apk" "${TMPROOT}/dash/-sample.apk"
+  cd "${TMPROOT}/dash" || return 1
+  run_tool -- -sample.apk
+  cd "${ROOT}" || return 1
+  assert_rc 0 || return 1
+  assert_out "==> artifact : -sample.apk" || return 1
+  assert_out "PASS" || return 1
+}
+
 # ------------------------------------------------------------ golden output
 #
 # The text report is read by people and, until --format json, by scripts that
@@ -1117,6 +1228,88 @@ t_golden_missing_toolchain() {
   golden_case missing-toolchain "${FIXTURES}/sample.apk"
 }
 
+# ------------------------------------------------------------------- layout
+#
+# android-16kb-check is one file in parts, numbered in its header: 1. pure
+# helpers, 2. results, 3. options, 4. toolchain, 5. checks, 6. main. These
+# tests read the script itself, not its output.
+
+# The code of part $1 (0 is everything before part 1): no comment lines and
+# no here-document bodies, so text the script prints is not read as code.
+script_part() {
+  awk -v want="$1" '
+    /^# =+ [0-9]\. / { part = $3 + 0; next }
+    want != "all" && part != want { next }
+    skip { if ($0 ~ /^EOF$/) skip = 0; next }
+    /^[[:space:]]*#/ { next }
+    { print }
+    /<<.?EOF.?$/ { skip = 1 }
+  ' "${TOOL}"
+}
+
+# The functions defined at the top level of part $1.
+part_functions() {
+  script_part "$1" | sed -n 's/^\([a-z_][a-z0-9_]*\)() {$/\1/p'
+}
+
+t_layout_parts_only_call_earlier_parts() {
+  local n m name
+  for (( n = 1; n <= 6; n++ )); do
+    if [[ -z "$(part_functions "${n}")" && "${n}" != 6 ]]; then
+      fail "part ${n} defines no functions; are the part markers intact?"
+      return 1
+    fi
+  done
+  for (( n = 1; n < 6; n++ )); do
+    for (( m = n + 1; m <= 6; m++ )); do
+      for name in $(part_functions "${m}"); do
+        if script_part "${n}" | grep -qE "(^|[^A-Za-z0-9_])${name}([^A-Za-z0-9_]|$)"; then
+          fail "part ${n} uses ${name}, which part ${m} defines"
+          return 1
+        fi
+      done
+    done
+  done
+  return 0
+}
+
+# Part 1 is text in, text out: no files, no tools that touch them, no exit.
+t_layout_pure_helpers_do_no_io() {
+  local hits
+  hits="$(script_part 1 | grep -nE \
+    '(^|[^A-Za-z0-9_])(unzip|find|mktemp|rm|cat|cp|mv|ln|cd|exec|exit|trap|source|OBJDUMP|ZIPALIGN|BUNDLETOOL_CMD|ARTIFACT|WORK)([^A-Za-z0-9_]|$)|>>?[[:space:]]*["/~]' || true)"
+  if [[ -n "${hits}" ]]; then
+    fail "part 1 does I/O: ${hits}"
+    return 1
+  fi
+  return 0
+}
+
+t_layout_no_network() {
+  local hits
+  hits="$(script_part all | grep -nE \
+    '(^|[^A-Za-z0-9_-])(curl|wget|nc|ncat|socat|telnet|ssh|scp|sftp|ftp)([^A-Za-z0-9_-]|$)|/dev/(tcp|udp)/' || true)"
+  if [[ -n "${hits}" ]]; then
+    fail "the script can reach the network: ${hits}"
+    return 1
+  fi
+  return 0
+}
+
+# A verdict or a 2 leaves only through finish(); --help and --version exit 0.
+t_layout_exits_only_through_finish() {
+  local exits
+  # A shell exit, not awk's "exit }" or a message's "(exit 2)".
+  exits="$(script_part all \
+    | grep -E '(^|[^A-Za-z0-9_(])exit([[:space:]]+[0-9"$]|[[:space:]]*(;|$))' || true)"
+  if [[ "$(printf '%s\n' "${exits}" | grep -cvE 'exit "[$]2"$|exit "[$][{]EXIT_ALIGNED[}]" ;;$')" != 0 \
+        || "$(printf '%s\n' "${exits}" | grep -c .)" != 3 ]]; then
+    fail "exit used outside finish(), --help and --version: ${exits}"
+    return 1
+  fi
+  return 0
+}
+
 # -------------------------------------------------------------------- runner
 
 printf 'android-16kb-check test suite\n\n'
@@ -1212,6 +1405,16 @@ check "golden: AAB with compressed libraries"       t_golden_aab_compressed
 check "golden: 32-bit-only artifact"                t_golden_only_32bit
 check "golden: 64-bit dir with no .so"              t_golden_empty_64bit_abi
 check "golden: missing toolchain"                   t_golden_missing_toolchain
+check "a symlinked library exits 2, not 0"         t_symlinked_library_is_two_not_pass
+check "names cannot inject workflow commands"       t_names_cannot_inject_workflow_commands
+check "the home directory is shown as ~"            t_home_directory_is_shown_as_tilde
+check "an unset HOME is not a failure"              t_unset_home_is_not_a_failure
+check "an unexpected failure exits 2, not 1"        t_unexpected_failure_is_two_not_one
+check "an artifact named -x.apk is read"            t_artifact_name_starting_with_dash_is_read
+check "layout: parts only call earlier parts"       t_layout_parts_only_call_earlier_parts
+check "layout: pure helpers do no I/O"              t_layout_pure_helpers_do_no_io
+check "layout: no network access"                   t_layout_no_network
+check "layout: exits only through finish"           t_layout_exits_only_through_finish
 
 printf '\n%s passed, %s failed\n' "${PASSED}" "${FAILED}"
 if (( FAILED > 0 )); then

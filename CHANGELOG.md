@@ -10,6 +10,74 @@ looks barely different.
 
 ## [Unreleased]
 
+## [1.4.0] - Unreleased
+
+The exit codes, options and JSON fields keep their meaning. Two finding ids
+are new, and paths under the home directory are now printed with `~`.
+
+### Added
+
+- Finding ids `archive-symlink` and `unexpected-failure` for the two new
+  exit-2 cases below. The field and id reference moved from the README to
+  `doc/json-output.md`.
+
+### Fixed
+
+- A command that fails where the script does not expect it, such as
+  `mktemp` with a full or read-only `TMPDIR`, now exits 2 with a
+  `CANNOT VERIFY` line naming the command, and `--format json` prints the
+  object. Before, the run ended with that command's status, usually 1 ("not
+  aligned"), and printed no JSON.
+  ([#29](https://github.com/saimskywalker/alignmint/issues/29))
+- With `HOME` unset and no `ANDROID_HOME`, the run stopped on an unbound
+  variable with exit 1. The default SDK directories are now skipped instead.
+- An artifact whose name starts with `-` (given after `--`) was passed to
+  `unzip` and `zipalign` as an option, so it was never read and the run
+  exited 2. It is now read like any other file.
+
+### Security and privacy
+
+- An archive that stores a native library path as a symbolic link exits 2
+  (`archive-symlink`) before anything is extracted. Info-ZIP `unzip` on Linux
+  recreates such a link, so objdump measured the file on the machine it
+  pointed at, and a crafted APK could pass on `/bin/sh`. The macOS `unzip`
+  refuses the link, which already gave a 2, for a different reason.
+- Module, ABI and library names from the artifact, and the `zipalign -v`
+  lines that quote them, are printed with a zero-width space between any two
+  colons and with control characters as `?`. A name such as
+  `::error::...` started a line of the report, and GitHub Actions ran it as
+  a workflow command. JSON keeps the exact names.
+- Paths under the home directory are printed as `~/...` in the report
+  header, in `CANNOT VERIFY` messages and in the JSON `tools` field, so a
+  report pasted into an issue or a public CI log no longer carries the user
+  name. The artifact path is still printed as given.
+- The `PR rules` workflow printed file names and diff lines from a pull
+  request in its lint-suppression step, so a file named like `::error::x.sh`
+  ran as a workflow command. Those lines are now printed between
+  `::stop-commands::` markers.
+
+### Changed
+
+- `android-16kb-check` is laid out in numbered parts (pure helpers, results,
+  options, toolchain, checks, main), each top-level phase is a function, and
+  `test/run.sh` checks that a part only calls the parts above it, that the
+  pure helpers do no I/O, that no network tool is called and that every exit
+  goes through `finish`. The text report has not changed; the golden files
+  pass unmodified.
+
+### Docs
+
+- README rewritten: a real screenshot, what each result label means, the
+  order in which the tools are found, and what the script reads, writes and
+  sends.
+- SECURITY.md named 1.0.x as the supported line; it is now 1.4.x, and it
+  describes what the script reads, writes and sends.
+- CONTRIBUTING.md and AGENTS.md said CI runs shellcheck 0.9. `ubuntu-latest`
+  is Ubuntu 26.04 since November 2026 and installs 0.11.0. The harness is
+  no longer "~200 lines".
+- The "Toolchain not found" issue template applied a `toolchain` label that
+  does not exist; it now applies `bug`.
+
 ## [1.3.0] - 2026-11-14
 
 ### Fixed
@@ -137,7 +205,9 @@ First release.
   be mistaken for one that passed.
 - `--help` and `--version`.
 
-[Unreleased]: https://github.com/saimskywalker/alignmint/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/saimskywalker/alignmint/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/saimskywalker/alignmint/compare/v1.3.0...v1.4.0
+[1.3.0]: https://github.com/saimskywalker/alignmint/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/saimskywalker/alignmint/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/saimskywalker/alignmint/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/saimskywalker/alignmint/releases/tag/v1.0.0

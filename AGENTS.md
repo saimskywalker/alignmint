@@ -13,14 +13,27 @@ code is the interface: `0` aligned, `1` unaligned, `2` could not verify.
 `test/run.sh` tests it against stubbed tools (`test/stubs/`) and tiny archives
 (`test/fixtures/`), with no Android SDK.
 
+The script stays one file. It is in numbered parts, and a part only calls
+functions from the parts above it (the `layout:` tests check this):
+
+| Part | Holds | I/O |
+|---|---|---|
+| 1. Pure helpers | version compare, JSON quoting, `safe_name`, `tilde_path`, `min_load_align` | none |
+| 2. Results | findings, `emit_json`, `finish`, `cannot_verify` | prints only |
+| 3. Options | `scan_format`, `parse_options` | checks the artifact exists |
+| 4. Toolchain | `resolve_*` | reads SDK and NDK directories |
+| 5. Checks | archive check, extraction, ELF check, `report_verdict` | runs the tools |
+| 6. main | phase order and traps | — |
+
 Read before you touch:
 
 - anything: the "The exit codes are the interface" and "Things to be careful
   with" sections of CONTRIBUTING.md.
 - a test: "What a good bug fix looks like" in CONTRIBUTING.md and
   `test/fixtures/README.md`.
-- the output: `test/golden/` pins the text report byte for byte; the README
-  "Finding ids" table and `test/check-json.py` pin `--format json`.
+- the output: `test/golden/` pins the text report byte for byte;
+  `doc/json-output.md` and `test/check-json.py` pin `--format json`. Names
+  from the artifact go through `safe_name`, tool paths through `tilde_path`.
 
 ## Commands
 
@@ -35,8 +48,8 @@ test -x android-16kb-check && ./android-16kb-check --help > /dev/null
 ```
 
 CI also parses several `--format json` runs with `test/check-json.py` (the
-"--format json output parses" step). CI's shellcheck is 0.9; see CONTRIBUTING.md
-for how its codes differ from a current one.
+"--format json output parses" step). CI's shellcheck is 0.11 (Ubuntu 26.04);
+see CONTRIBUTING.md for how 0.9 codes differ.
 
 Run the tests whose name contains a word while iterating: `test/run.sh golden`.
 

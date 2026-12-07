@@ -111,3 +111,33 @@ def patch_method(path, entry, method=14):
     open(path, "wb").write(bytes(data))
 
 patch_method("unreadable-entry.apk", b"lib/arm64-v8a/libopaque.so")
+
+
+def make_with_link(path, entries, link, target):
+    """As make(), plus one entry stored as a Unix symbolic link to target."""
+    make(path, entries)
+    info = zipfile.ZipInfo(link, date_time=(2026, 12, 1, 0, 0, 0))
+    info.create_system = 3  # Unix, so unzip reads the mode bits below
+    info.external_attr = 0o120777 << 16  # S_IFLNK | 0777
+    with zipfile.ZipFile(path, "a") as z:
+        z.writestr(info, target)
+
+# A 64-bit .so stored as a symbolic link that leaves the archive. Info-ZIP
+# unzip on Linux recreates it, so objdump would read /bin/sh on the machine
+# running the check instead of a library from the artifact.
+make_with_link("symlink-lib.apk", [
+    ("AndroidManifest.xml", b"fixture\n"),
+    ("lib/armeabi-v7a/liblegacy.so", SO),
+], "lib/arm64-v8a/libexample.so", "../../../../../../../../../../bin/sh")
+# Module and ABI directory names that GitHub Actions would run as workflow
+# commands if a line of the text report started with them.
+make("workflow-command-names.apk", [
+    ("AndroidManifest.xml", b"fixture\n"),
+    ("lib/arm64-v8a/::warning::forged.so", SO),
+    ("lib/::error title=forged::32-bit/liblegacy.so", SO),
+])
+make("workflow-command-module.aab", [
+    ("BundleConfig.pb", b"fixture\n"),
+    ("base/lib/arm64-v8a/libexample.so", SO),
+    ("::notice::forged/lib/arm64-v8a/libfeature.so", SO),
+])
