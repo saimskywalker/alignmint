@@ -1,7 +1,7 @@
 ---
 name: Toolchain not found (exit 2)
 about: The check exits 2 on a machine where the tools really are installed
-labels: toolchain
+labels: bug
 ---
 
 Exit 2 means the check could not verify the artifact — usually correctly. Open

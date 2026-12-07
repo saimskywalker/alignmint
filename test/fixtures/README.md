@@ -16,6 +16,9 @@ matters here is only where the entries sit inside the archive.
 | `escape-names.apk` | a 64-bit lib named `lib"quote\back.so`, so `--format json` has to escape a quote and a backslash |
 | `compressed-libs.apk` | `lib/arm64-v8a/` and `lib/armeabi-v7a/` with every entry deflated, as `useLegacyPackaging = true` packages them |
 | `unreadable-entry.apk` | two 64-bit `.so`, one of them stored with a compression method `unzip` cannot decode, so extraction is necessarily partial |
+| `symlink-lib.apk` | `lib/arm64-v8a/libexample.so` stored as a Unix symbolic link to `../../../../../../../../../../bin/sh`, plus a 32-bit lib |
+| `workflow-command-names.apk` | a 64-bit lib named `::warning::forged.so` and a 32-bit ABI directory named `::error title=forged::32-bit`, names GitHub Actions would run as workflow commands at the start of a line |
+| `workflow-command-module.aab` | `base/lib/` plus a module named `::notice::forged` with its own 64-bit lib |
 
 Committed as binaries so the suite needs no zip tool. Regenerate with
 `make-fixtures.py` if the layout ever has to change.

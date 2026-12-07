@@ -22,11 +22,11 @@ be clean — not "clean apart from the informational ones". No new
 `# shellcheck disable` lines: fix the finding. Only a maintainer can waive
 this, with the `suppression-ok` label.
 
-Mind the version gap while you are there: `ubuntu-latest` still installs
-shellcheck 0.9, and a current local shellcheck is 0.11. They do not always use
-the same code for the same finding — indirectly-invoked functions are SC2317
-on 0.9 and SC2329 from 0.10 onward — so read the CI log, not only the local
-run.
+Mind the version gap while you are there. CI's `ubuntu-latest` is Ubuntu
+26.04 and installs shellcheck 0.11; Ubuntu 24.04 and other older systems ship
+0.9. They do not always use the same code for the same finding —
+indirectly-invoked functions are SC2317 on 0.9 and SC2329 from 0.10 onward —
+which is why `test/run.sh` disables both.
 
 ## Pull requests
 
@@ -105,9 +105,29 @@ else. Please keep it that way — a suite that only runs on a configured Android
 machine is a suite that stops being run. If a change genuinely cannot be tested
 against a stub, say so in the PR rather than leaving it uncovered silently.
 
-`bats` is not used. The harness is ~200 lines of bash with no install step,
-which is a deliberate trade: one fewer thing to have installed before you can
+`bats` is not used. The harness is plain bash with no install step, which is
+a deliberate trade: one fewer thing to have installed before you can
 run the tests on the machine where the bug reproduced.
+
+## How the script is laid out
+
+`android-16kb-check` stays one file, so that installing it is one download.
+Inside, it is in numbered parts, marked with `# ===== N.` lines, and a part
+only calls functions from the parts above it:
+
+| Part | Holds | Touches files or tools |
+|---|---|---|
+| 1. Pure helpers | `version_gt`, JSON quoting, `safe_name`, `tilde_path`, `min_load_align` | no |
+| 2. Results | `usage`, the finding and library records, `emit_json`, `finish`, `cannot_verify` | prints only |
+| 3. Options | `scan_format`, `parse_options` | checks that the artifact exists |
+| 4. Toolchain | finding `llvm-objdump`, `bundletool` and `zipalign` | reads the SDK and NDK directories |
+| 5. Checks | the archive check, extraction, the ELF check, `report_verdict` | runs the tools on the artifact |
+| 6. main | the order of the phases, and the traps | — |
+
+The `layout:` tests in `test/run.sh` check the call direction, that part 1
+does no I/O, that no network tool is called, and that `exit` appears only in
+`finish` and the `--help` and `--version` cases. Put a new helper in the
+lowest part it fits.
 
 ## Things to be careful with
 
@@ -144,8 +164,14 @@ scripts. Keep failures and diagnostics on stderr. The text report is pinned
 byte for byte by `test/golden/`, and with `--format json` stdout carries the
 JSON object and nothing else. A new exit path goes through `cannot_verify` or
 `finish`, so it reports in both formats. `cannot_verify` takes a finding id
-first; reuse one from the README's "Finding ids" table where it fits, and add
-a row there if a new one is needed.
+first; reuse one from the "Finding ids" table in `doc/json-output.md` where it
+fits, and add a row there if a new one is needed.
+
+**Text that comes from the artifact.** Module, ABI and library names are
+chosen by whoever built the archive, and the report often lands in a CI log.
+Print them through `safe_name`, which breaks up `::` so GitHub Actions cannot
+run them as workflow commands. Print tool and SDK paths through `tilde_path`,
+so the user name does not end up in a pasted report.
 
 ## Scope
 
