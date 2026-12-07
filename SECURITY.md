@@ -6,7 +6,7 @@ Only the latest release line gets security fixes.
 
 | Version | Supported |
 |---|---|
-| 1.0.x | yes |
+| 1.4.x | yes |
 | older | no |
 
 ## Reporting a vulnerability
@@ -32,3 +32,18 @@ Please include:
 
 You should hear back usually within a week. Once a fix is ready it is released
 and the advisory is published, with credit to you unless you prefer otherwise.
+
+## What the script reads, writes and sends
+
+- It opens no network connection and sends no telemetry. `test/run.sh` fails
+  if a network tool such as `curl` or `wget` appears in the script.
+- It reads the artifact, and looks in the SDK and NDK directories for
+  `llvm-objdump` and `zipalign`. It runs `unzip`, `llvm-objdump`, `zipalign`
+  or `bundletool` (through `java` for a jar) on the artifact.
+- It writes only a `mktemp -d` directory under `${TMPDIR}`, holding the
+  extracted native libraries, and removes it when it exits. The artifact is
+  not modified.
+- An archive that stores a library path as a symbolic link is refused before
+  extraction. Names from the archive are printed so that GitHub Actions
+  cannot run them as workflow commands, and paths under the home directory
+  are printed as `~/...`.

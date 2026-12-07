@@ -24,11 +24,22 @@
 # reported as SKIP rather than passed over silently.
 #
 # Exit codes — see --help. 2 means "could not verify" and is NOT a pass.
+#
+# The file is one script so that it can be installed with one download. It is
+# laid out in parts, and a part only calls functions from the parts above it
+# (test/run.sh checks this):
+#
+#   1. Pure helpers   text in, text out: no files, no tools, no exit
+#   2. Results        findings, the JSON object, and every exit
+#   3. Options        the command line
+#   4. Toolchain      finding llvm-objdump, bundletool and zipalign
+#   5. Checks         reading the artifact: archive alignment, then ELF
+#   6. main
 
-set -euo pipefail
+set -Eeuo pipefail
 
 PROGRAM="android-16kb-check"
-VERSION="1.3.0"
+VERSION="1.4.0"
 
 # The three-way exit contract. 2 exists so a machine without the toolchain
 # reports "unproven" instead of "fine", which is the failure mode that lets an
@@ -36,6 +47,143 @@ VERSION="1.3.0"
 readonly EXIT_ALIGNED=0
 readonly EXIT_UNALIGNED=1
 readonly EXIT_CANNOT_VERIFY=2
+
+# ============================================================ 1. Pure helpers
+
+# Is dotted version $1 strictly greater than dotted version $2?
+#
+# Done in bash rather than with `sort`, because every portable spelling of this
+# has a trap in it. `sort -V` is a GNU extension. `sort -t. -k1,1n` looks right
+# but only works on bare versions: fed whole PATHS it puts the directory prefix
+# in field 1, where a numeric compare reads it as 0 on both BSD and GNU, so the
+# major version is never compared at all and 26.3.x beats 28.2.x.
+version_gt() {
+  local -a a b
+  IFS=. read -r -a a <<<"$1"
+  IFS=. read -r -a b <<<"$2"
+  local i x y n=$(( ${#a[@]} > ${#b[@]} ? ${#a[@]} : ${#b[@]} ))
+  for (( i = 0; i < n; i++ )); do
+    x="${a[i]:-0}"
+    y="${b[i]:-0}"
+    [[ "${x}" =~ ^[0-9]+$ ]] || x=0
+    [[ "${y}" =~ ^[0-9]+$ ]] || y=0
+    # 10# so a zero-padded field is not read as octal.
+    if (( 10#${x} > 10#${y} )); then return 0; fi
+    if (( 10#${x} < 10#${y} )); then return 1; fi
+  done
+  return 1
+}
+
+# JSON string literal for $1 into the variable named $2. The locals carry a
+# prefix so that the caller's variable name cannot be one of them.
+json_quote() {
+  local _jq_s="$1" _jq_out="" _jq_c _jq_code _jq_i
+  _jq_s=${_jq_s//\\/\\\\}
+  _jq_s=${_jq_s//\"/\\\"}
+  # Control characters are rare (an artifact path can hold a tab or a
+  # newline), so the character loop only runs when there is one.
+  if [[ "${_jq_s}" == *[[:cntrl:]]* ]]; then
+    for (( _jq_i = 0; _jq_i < ${#_jq_s}; _jq_i++ )); do
+      _jq_c="${_jq_s:_jq_i:1}"
+      case "${_jq_c}" in
+        [[:cntrl:]])
+          printf -v _jq_code '%d' "'${_jq_c}"
+          printf -v _jq_c '\\u%04x' "${_jq_code}"
+          ;;
+      esac
+      _jq_out+="${_jq_c}"
+    done
+    _jq_s="${_jq_out}"
+  fi
+  printf -v "$2" '"%s"' "${_jq_s}"
+}
+
+# As json_quote, but an empty $1 becomes null.
+json_or_null() {
+  if [[ -z "$1" ]]; then
+    printf -v "$2" 'null'
+  else
+    json_quote "$1" "$2"
+  fi
+}
+
+# A name from inside the artifact (module, ABI directory, library), made safe
+# to print, into the variable named $2. The artifact may come from someone
+# else, and the text report often ends up in a CI log. GitHub Actions runs a
+# log line that starts with "::" (after leading spaces) as a workflow command,
+# and a module or ABI name starts a line of the report, so every "::" gets a
+# zero-width space in the middle. Control characters become "?", so a name
+# cannot start a line of its own.
+safe_name() {
+  local _sn_s="$1"
+  _sn_s="${_sn_s//[[:cntrl:]]/?}"
+  _sn_s="${_sn_s//::/:$'\xe2\x80\x8b':}"
+  printf -v "$2" '%s' "${_sn_s}"
+}
+
+# Path $1 with the home directory written as "~", into the variable named $2,
+# so that a report pasted into an issue or a public CI log does not carry the
+# user name.
+tilde_path() {
+  local _tp_home="${HOME:-}" _tp_p="$1"
+  _tp_home="${_tp_home%/}"
+  if [[ -n "${_tp_home}" && "${_tp_p}" == "${_tp_home}/"* ]]; then
+    printf -v _tp_p '~%s' "${_tp_p#"${_tp_home}"}"
+  fi
+  printf -v "$2" '%s' "${_tp_p}"
+}
+
+# The lowest LOAD segment alignment in `objdump -p` output $1, as the N of
+# 2**N, into the variable named $2; empty when no LOAD segment had a readable
+# alignment. objdump -p prints one 'align 2**N' per program header. Only LOAD
+# matters; anything below 2**14 breaks on a 16 KB-page device.
+min_load_align() {
+  local _ml_aligns _ml_token _ml_exp _ml_worst=""
+  _ml_aligns="$(printf '%s\n' "$1" \
+                  | awk '$1=="LOAD"{for(i=1;i<=NF;i++) if($i=="align") print $(i+1)}')"
+  while read -r _ml_token; do
+    _ml_exp="${_ml_token#2\*\*}"
+    [[ "${_ml_exp}" =~ ^[0-9]+$ ]] || continue
+    if [[ -z "${_ml_worst}" ]] || (( 10#${_ml_exp} < 10#${_ml_worst} )); then
+      _ml_worst="${_ml_exp}"
+    fi
+  done <<EOF
+${_ml_aligns}
+EOF
+  printf -v "$2" '%s' "${_ml_worst}"
+}
+
+# ================================================================= 2. Results
+# --format json is built from what the run recorded on the way, without
+# changing a byte of the text report. Plain bash 3.2, no jq or python: the
+# script has to run on the /bin/bash macOS ships.
+#
+# The object opens with the envelope shared by the tools in this family
+# (schemaVersion, tool, exitCode, summary, findings), and the fields that are
+# specific to this check follow it. Keys are camelCase.
+#
+# With json, file descriptor 3 is the real stdout and carries only the JSON
+# object; fd 1 is pointed at stderr once the options are parsed, so nothing
+# the text report prints can end up in front of or behind the object.
+
+OUTPUT_FORMAT="text"
+JSON_SCHEMA_VERSION=1
+JSON_TOOL_NAME="alignmint"
+ARTIFACT=""
+KIND=""
+OBJDUMP=""
+OBJDUMP_SHOWN=""    # OBJDUMP with the home directory as "~"
+ARCHIVE_CMD=""      # the archive tool as the header names it
+ARCHIVE_JSON="null" # the archive check's result, once it has one
+LIB_JSON=""         # the library records, comma-separated
+FINDINGS_JSON=""    # the findings, comma-separated
+COUNT_ERROR=0
+COUNT_WARNING=0
+COUNT_INFO=0
+FINISHED=""         # set once finish() has started
+FAILED_COMMAND=""   # the last command that failed, for the EXIT trap
+EXIT_STATUS=0       # the status the EXIT trap found
+WORK=""             # the temporary directory, once there is one
 
 usage() {
   cat <<EOF
@@ -88,83 +236,6 @@ PREREQUISITES
   zipalign       for APK input: ships in \$ANDROID_HOME/build-tools/<version>/
   unzip          to read the libraries out of the archive.
 EOF
-}
-
-# Every "cannot verify" path funnels through here so the distinction between
-# "unaligned" and "unproven" can never be blurred by a stray exit 1.
-#
-# $1 is a stable id for the cause, used only by --format json (see "Finding
-# ids" in the README); $2 is the reason and the rest are explanation lines.
-# With --format json it also emits the JSON result, verdict "unverified".
-cannot_verify() {
-  local id="$1" line
-  shift
-  printf '%s: CANNOT VERIFY — %s\n' "${PROGRAM}" "$1" >&2
-  for line in "${@:2}"; do
-    printf '  %s\n' "${line}" >&2
-  done
-  printf '  Exit code 2 means unproven, not passed.\n' >&2
-  add_finding "${id}" error "$1"
-  finish unverified "${EXIT_CANNOT_VERIFY}" "$@"
-}
-
-# --------------------------------------------------------------- JSON output --
-# --format json is built from what the run recorded on the way, without
-# changing a byte of the text report. Plain bash 3.2, no jq or python: the
-# script has to run on the /bin/bash macOS ships.
-#
-# The object opens with the envelope shared by the tools in this family
-# (schemaVersion, tool, exitCode, summary, findings), and the fields that are
-# specific to this check follow it. Keys are camelCase.
-#
-# With json, file descriptor 3 is the real stdout and carries only the JSON
-# object; fd 1 is pointed at stderr once the options are parsed, so nothing
-# the text report prints can end up in front of or behind the object.
-
-OUTPUT_FORMAT="text"
-JSON_SCHEMA_VERSION=1
-JSON_TOOL_NAME="alignmint"
-KIND=""
-OBJDUMP=""
-ARCHIVE_CMD=""      # the archive tool as the header names it
-ARCHIVE_JSON="null" # the archive check's result, once it has one
-LIB_JSON=""         # the library records, comma-separated
-FINDINGS_JSON=""    # the findings, comma-separated
-COUNT_ERROR=0
-COUNT_WARNING=0
-COUNT_INFO=0
-
-# JSON string literal for $1 into the variable named $2. The locals carry a
-# prefix so that the caller's variable name cannot be one of them.
-json_quote() {
-  local _jq_s="$1" _jq_out="" _jq_c _jq_code _jq_i
-  _jq_s=${_jq_s//\\/\\\\}
-  _jq_s=${_jq_s//\"/\\\"}
-  # Control characters are rare (an artifact path can hold a tab or a
-  # newline), so the character loop only runs when there is one.
-  if [[ "${_jq_s}" == *[[:cntrl:]]* ]]; then
-    for (( _jq_i = 0; _jq_i < ${#_jq_s}; _jq_i++ )); do
-      _jq_c="${_jq_s:_jq_i:1}"
-      case "${_jq_c}" in
-        [[:cntrl:]])
-          printf -v _jq_code '%d' "'${_jq_c}"
-          printf -v _jq_c '\\u%04x' "${_jq_code}"
-          ;;
-      esac
-      _jq_out+="${_jq_c}"
-    done
-    _jq_s="${_jq_out}"
-  fi
-  printf -v "$2" '"%s"' "${_jq_s}"
-}
-
-# As json_quote, but an empty $1 becomes null.
-json_or_null() {
-  if [[ -z "$1" ]]; then
-    printf -v "$2" 'null'
-  else
-    json_quote "$1" "$2"
-  fi
 }
 
 # One finding: $1 stable id, $2 severity (error, warning or info), $3 message.
@@ -241,7 +312,7 @@ emit_json() {
   json_quote "${VERSION}" tool_version
   json_or_null "${ARTIFACT:-}" artifact
   json_or_null "${KIND}" kind
-  json_or_null "${OBJDUMP}" objdump
+  json_or_null "${OBJDUMP_SHOWN}" objdump
   json_or_null "${ARCHIVE_CMD}" archive
   shift 3
   for line in "$@"; do
@@ -276,28 +347,37 @@ emit_json() {
 # Every exit with a verdict goes through here: $1 verdict, $2 exit code,
 # $3 reason, $4... hints. The text report has already been printed.
 finish() {
+  FINISHED=1
   if [[ "${OUTPUT_FORMAT}" == "json" ]]; then
     emit_json "$@"
   fi
   exit "$2"
 }
 
-# ------------------------------------------------------------------ options --
+# Every "cannot verify" path funnels through here so the distinction between
+# "unaligned" and "unproven" can never be blurred by a stray exit 1.
+#
+# $1 is a stable id for the cause, used only by --format json (see "Finding
+# ids" in the README); $2 is the reason and the rest are explanation lines.
+# With --format json it also emits the JSON result, verdict "unverified".
+cannot_verify() {
+  local id="$1" line
+  shift
+  printf '%s: CANNOT VERIFY — %s\n' "${PROGRAM}" "$1" >&2
+  for line in "${@:2}"; do
+    printf '  %s\n' "${line}" >&2
+  done
+  printf '  Exit code 2 means unproven, not passed.\n' >&2
+  add_finding "${id}" error "$1"
+  finish unverified "${EXIT_CANNOT_VERIFY}" "$@"
+}
 
-ARTIFACT=""
+# =============================================================== 3. Options
+
 NDK_DIR=""
 NDK_SOURCE=""
 BUNDLETOOL_SPEC="${BUNDLETOOL:-}"
-positional=()
-end_of_options=0
-
-if [[ -n "${ANDROID_NDK_HOME:-}" ]]; then
-  NDK_DIR="${ANDROID_NDK_HOME}"
-  NDK_SOURCE="ANDROID_NDK_HOME"
-elif [[ -n "${ANDROID_NDK_ROOT:-}" ]]; then
-  NDK_DIR="${ANDROID_NDK_ROOT}"
-  NDK_SOURCE="ANDROID_NDK_ROOT"
-fi
+ARTIFACT_ARG=""     # ARTIFACT as the tools are given it
 
 need_value() {
   # $1 = flag name, $2 = number of args remaining after the flag, $3 = the
@@ -340,12 +420,9 @@ scan_format() {
   done
   if (( bad == 0 )) && [[ "${fmt}" == "json" ]]; then
     OUTPUT_FORMAT="json"
+    exec 3>&1
   fi
 }
-scan_format "$@"
-if [[ "${OUTPUT_FORMAT}" == "json" ]]; then
-  exec 3>&1
-fi
 
 check_format() {
   case "$1" in
@@ -355,78 +432,103 @@ check_format() {
   esac
 }
 
-while (( $# )); do
-  if (( end_of_options )); then
-    positional+=("$1")
-    shift
-    continue
+# The options in $@, then the artifact: sets NDK_DIR, NDK_SOURCE,
+# BUNDLETOOL_SPEC, ARTIFACT and KIND, or stops with exit 2.
+parse_options() {
+  local -a positional=()
+  local end_of_options=0
+
+  if [[ -n "${ANDROID_NDK_HOME:-}" ]]; then
+    NDK_DIR="${ANDROID_NDK_HOME}"
+    NDK_SOURCE="ANDROID_NDK_HOME"
+  elif [[ -n "${ANDROID_NDK_ROOT:-}" ]]; then
+    NDK_DIR="${ANDROID_NDK_ROOT}"
+    NDK_SOURCE="ANDROID_NDK_ROOT"
   fi
-  case "$1" in
-    --) end_of_options=1 ;;
-    -h|--help) usage; exit "${EXIT_ALIGNED}" ;;
-    -V|--version) printf '%s %s\n' "${PROGRAM}" "${VERSION}"; exit "${EXIT_ALIGNED}" ;;
-    --ndk) need_value --ndk $(( $# - 1 )) "${2:-}"; NDK_DIR="$2"; NDK_SOURCE="--ndk"; shift ;;
-    --ndk=*) NDK_DIR="${1#--ndk=}"; NDK_SOURCE="--ndk"
-             [[ -n "${NDK_DIR}" ]] || cannot_verify option-invalid "--ndk requires a value." ;;
-    --bundletool) need_value --bundletool $(( $# - 1 )) "${2:-}"; BUNDLETOOL_SPEC="$2"; shift ;;
-    --bundletool=*) BUNDLETOOL_SPEC="${1#--bundletool=}"
-                    [[ -n "${BUNDLETOOL_SPEC}" ]] || cannot_verify option-invalid "--bundletool requires a value." ;;
-    --format) need_value --format $(( $# - 1 )) "${2:-}"; check_format "$2"; shift ;;
-    --format=*) check_format "${1#--format=}" ;;
-    -*) cannot_verify option-invalid "unknown option: $1" "Run ${PROGRAM} --help for usage." ;;
-    *) positional+=("$1") ;;
+
+  while (( $# )); do
+    if (( end_of_options )); then
+      positional+=("$1")
+      shift
+      continue
+    fi
+    case "$1" in
+      --) end_of_options=1 ;;
+      -h|--help) usage; exit "${EXIT_ALIGNED}" ;;
+      -V|--version) printf '%s %s\n' "${PROGRAM}" "${VERSION}"; exit "${EXIT_ALIGNED}" ;;
+      --ndk) need_value --ndk $(( $# - 1 )) "${2:-}"; NDK_DIR="$2"; NDK_SOURCE="--ndk"; shift ;;
+      --ndk=*) NDK_DIR="${1#--ndk=}"; NDK_SOURCE="--ndk"
+               [[ -n "${NDK_DIR}" ]] || cannot_verify option-invalid "--ndk requires a value." ;;
+      --bundletool) need_value --bundletool $(( $# - 1 )) "${2:-}"; BUNDLETOOL_SPEC="$2"; shift ;;
+      --bundletool=*) BUNDLETOOL_SPEC="${1#--bundletool=}"
+                      [[ -n "${BUNDLETOOL_SPEC}" ]] || cannot_verify option-invalid "--bundletool requires a value." ;;
+      --format) need_value --format $(( $# - 1 )) "${2:-}"; check_format "$2"; shift ;;
+      --format=*) check_format "${1#--format=}" ;;
+      -*) cannot_verify option-invalid "unknown option: $1" "Run ${PROGRAM} --help for usage." ;;
+      *) positional+=("$1") ;;
+    esac
+    shift
+  done
+
+  # From here on the text report goes to stderr in json mode; fd 3 keeps stdout.
+  if [[ "${OUTPUT_FORMAT}" == "json" ]]; then
+    exec 1>&2
+  fi
+
+  if (( ${#positional[@]} == 0 )); then
+    cannot_verify artifact-missing "no artifact given." \
+      "Usage: ${PROGRAM} [options] <path-to.apk|path-to.aab>" \
+      "Run ${PROGRAM} --help for the full option list."
+  fi
+  if (( ${#positional[@]} > 1 )); then
+    cannot_verify option-invalid "expected exactly one artifact, got ${#positional[@]}." \
+      "Extra arguments: ${positional[*]:1}"
+  fi
+  ARTIFACT="${positional[0]}"
+
+  if [[ ! -e "${ARTIFACT}" ]]; then
+    cannot_verify artifact-missing "artifact not found: ${ARTIFACT}" \
+      "Build one first, then point this tool at the .aab or .apk it produced."
+  fi
+  if [[ ! -f "${ARTIFACT}" ]]; then
+    cannot_verify artifact-invalid "not a regular file: ${ARTIFACT}"
+  fi
+
+  case "${ARTIFACT}" in
+    *.aab) KIND=aab ;;
+    *.apk) KIND=apk ;;
+    *) cannot_verify artifact-invalid "expected a .aab or .apk, got: ${ARTIFACT}" \
+         "The check reads the archive layout, which differs between the two." ;;
   esac
-  shift
-done
 
-# From here on the text report goes to stderr in json mode; fd 3 keeps stdout.
-if [[ "${OUTPUT_FORMAT}" == "json" ]]; then
-  exec 1>&2
-fi
+  # The path the tools are given. A name that starts with "-" (reachable
+  # after --) would be read by zipalign and unzip as an option.
+  case "${ARTIFACT}" in
+    -*) ARTIFACT_ARG="./${ARTIFACT}" ;;
+    *) ARTIFACT_ARG="${ARTIFACT}" ;;
+  esac
+}
 
-if (( ${#positional[@]} == 0 )); then
-  cannot_verify artifact-missing "no artifact given." \
-    "Usage: ${PROGRAM} [options] <path-to.apk|path-to.aab>" \
-    "Run ${PROGRAM} --help for the full option list."
-fi
-if (( ${#positional[@]} > 1 )); then
-  cannot_verify option-invalid "expected exactly one artifact, got ${#positional[@]}." \
-    "Extra arguments: ${positional[*]:1}"
-fi
-ARTIFACT="${positional[0]}"
-
-if [[ ! -e "${ARTIFACT}" ]]; then
-  cannot_verify artifact-missing "artifact not found: ${ARTIFACT}" \
-    "Build one first, then point this tool at the .aab or .apk it produced."
-fi
-if [[ ! -f "${ARTIFACT}" ]]; then
-  cannot_verify artifact-invalid "not a regular file: ${ARTIFACT}"
-fi
-
-case "${ARTIFACT}" in
-  *.aab) KIND=aab ;;
-  *.apk) KIND=apk ;;
-  *) cannot_verify artifact-invalid "expected a .aab or .apk, got: ${ARTIFACT}" \
-       "The check reads the archive layout, which differs between the two." ;;
-esac
-
-# ----------------------------------------------------------------- toolchain --
+# ============================================================= 4. Toolchain
 # Everything is resolved up front. Failing after half the work is done invites
 # reading a partial report as a result.
 
-command -v unzip >/dev/null 2>&1 || cannot_verify tool-missing "unzip not found on PATH." \
-  "It is needed to read the native libraries out of the archive." \
-  "Debian/Ubuntu: apt-get install unzip    macOS: preinstalled"
+SDK_ROOT=""
+BUNDLETOOL_CMD=()
+ZIPALIGN=""
 
-SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-if [[ -z "${SDK_ROOT}" ]]; then
-  for candidate in "${HOME}/Library/Android/sdk" "${HOME}/Android/Sdk"; do
-    if [[ -d "${candidate}" ]]; then
-      SDK_ROOT="${candidate}"
-      break
-    fi
-  done
-fi
+resolve_sdk_root() {
+  local candidate
+  SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+  if [[ -z "${SDK_ROOT}" && -n "${HOME:-}" ]]; then
+    for candidate in "${HOME}/Library/Android/sdk" "${HOME}/Android/Sdk"; do
+      if [[ -d "${candidate}" ]]; then
+        SDK_ROOT="${candidate}"
+        break
+      fi
+    done
+  fi
+}
 
 # llvm-objdump inside an NDK lives under a host-triple directory whose name is
 # not knowable up front (darwin-x86_64, linux-x86_64, ...), hence the glob.
@@ -437,30 +539,6 @@ objdump_in_ndk() {
       printf '%s\n' "${cand}"
       return 0
     fi
-  done
-  return 1
-}
-
-# Is dotted version $1 strictly greater than dotted version $2?
-#
-# Done in bash rather than with `sort`, because every portable spelling of this
-# has a trap in it. `sort -V` is a GNU extension. `sort -t. -k1,1n` looks right
-# but only works on bare versions: fed whole PATHS it puts the directory prefix
-# in field 1, where a numeric compare reads it as 0 on both BSD and GNU, so the
-# major version is never compared at all and 26.3.x beats 28.2.x.
-version_gt() {
-  local -a a b
-  IFS=. read -r -a a <<<"$1"
-  IFS=. read -r -a b <<<"$2"
-  local i x y n=$(( ${#a[@]} > ${#b[@]} ? ${#a[@]} : ${#b[@]} ))
-  for (( i = 0; i < n; i++ )); do
-    x="${a[i]:-0}"
-    y="${b[i]:-0}"
-    [[ "${x}" =~ ^[0-9]+$ ]] || x=0
-    [[ "${y}" =~ ^[0-9]+$ ]] || y=0
-    # 10# so a zero-padded field is not read as octal.
-    if (( 10#${x} > 10#${y} )); then return 0; fi
-    if (( 10#${x} < 10#${y} )); then return 1; fi
   done
   return 1
 }
@@ -485,42 +563,43 @@ highest_ndk() {
   return 0
 }
 
-if [[ -n "${NDK_DIR}" ]]; then
-  # An explicitly named NDK is authoritative. Silently falling back to some
-  # other objdump would report on a toolchain nobody asked for.
-  if ! OBJDUMP="$(objdump_in_ndk "${NDK_DIR}")"; then
-    cannot_verify tool-missing "no llvm-objdump under the NDK named by ${NDK_SOURCE}: ${NDK_DIR}" \
-      "Expected ${NDK_DIR}/toolchains/llvm/prebuilt/<host>/bin/llvm-objdump" \
-      "Install it with: sdkmanager 'ndk;28.2.13676358'" \
-      "$(if [[ "${NDK_SOURCE}" == "--ndk" ]]; then
-           echo "Or drop --ndk to fall back to auto-detection."
-         else
-           echo "Or unset ${NDK_SOURCE} to fall back to auto-detection."
-         fi)"
+resolve_objdump() {
+  local ndk_candidate shown
+  if [[ -n "${NDK_DIR}" ]]; then
+    # An explicitly named NDK is authoritative. Silently falling back to some
+    # other objdump would report on a toolchain nobody asked for.
+    if ! OBJDUMP="$(objdump_in_ndk "${NDK_DIR}")"; then
+      tilde_path "${NDK_DIR}" shown
+      cannot_verify tool-missing "no llvm-objdump under the NDK named by ${NDK_SOURCE}: ${shown}" \
+        "Expected ${shown}/toolchains/llvm/prebuilt/<host>/bin/llvm-objdump" \
+        "Install it with: sdkmanager 'ndk;28.2.13676358'" \
+        "$(if [[ "${NDK_SOURCE}" == "--ndk" ]]; then
+             echo "Or drop --ndk to fall back to auto-detection."
+           else
+             echo "Or unset ${NDK_SOURCE} to fall back to auto-detection."
+           fi)"
+    fi
+  elif [[ -n "${SDK_ROOT}" && -d "${SDK_ROOT}/ndk" ]]; then
+    ndk_candidate="$(highest_ndk "${SDK_ROOT}")"
+    if [[ -n "${ndk_candidate}" ]]; then
+      OBJDUMP="$(objdump_in_ndk "${ndk_candidate}" || true)"
+    fi
   fi
-elif [[ -n "${SDK_ROOT}" && -d "${SDK_ROOT}/ndk" ]]; then
-  ndk_candidate="$(highest_ndk "${SDK_ROOT}")"
-  if [[ -n "${ndk_candidate}" ]]; then
-    OBJDUMP="$(objdump_in_ndk "${ndk_candidate}" || true)"
+
+  if [[ -z "${OBJDUMP}" ]]; then
+    OBJDUMP="$(command -v llvm-objdump 2>/dev/null || command -v objdump 2>/dev/null || true)"
   fi
-fi
 
-if [[ -z "${OBJDUMP}" ]]; then
-  OBJDUMP="$(command -v llvm-objdump 2>/dev/null || command -v objdump 2>/dev/null || true)"
-fi
+  if [[ -z "${OBJDUMP}" ]]; then
+    cannot_verify tool-missing "no llvm-objdump found." \
+      "It ships with the Android NDK. Install one:" \
+      "    sdkmanager 'ndk;28.2.13676358'" \
+      "Then set ANDROID_HOME (or pass --ndk /path/to/ndk/28.2.13676358)." \
+      "GNU objdump on PATH also works if you have binutils."
+  fi
+}
 
-if [[ -z "${OBJDUMP}" ]]; then
-  cannot_verify tool-missing "no llvm-objdump found." \
-    "It ships with the Android NDK. Install one:" \
-    "    sdkmanager 'ndk;28.2.13676358'" \
-    "Then set ANDROID_HOME (or pass --ndk /path/to/ndk/28.2.13676358)." \
-    "GNU objdump on PATH also works if you have binutils."
-fi
-
-# bundletool for AAB, zipalign for APK. Resolved here, used further down.
-BUNDLETOOL_CMD=()
-ZIPALIGN=""
-if [[ "${KIND}" == "aab" ]]; then
+resolve_bundletool() {
   if [[ -n "${BUNDLETOOL_SPEC}" ]]; then
     case "${BUNDLETOOL_SPEC}" in
       *.jar)
@@ -553,7 +632,10 @@ if [[ "${KIND}" == "aab" ]]; then
       "and pass --bundletool /path/to/bundletool-all.jar" \
       "An APK needs zipalign instead of bundletool."
   fi
-else
+}
+
+resolve_zipalign() {
+  local cand shown
   for cand in "${SDK_ROOT:-/nonexistent}"/build-tools/*/zipalign; do
     # Later build-tools versions sort last; the newest is the one we want.
     [[ -x "${cand}" ]] && ZIPALIGN="${cand}"
@@ -562,33 +644,54 @@ else
     ZIPALIGN="$(command -v zipalign 2>/dev/null || true)"
   fi
   if [[ -z "${ZIPALIGN}" ]]; then
+    tilde_path "${SDK_ROOT:-<no SDK root known>}" shown
     cannot_verify tool-missing "zipalign not found." \
       "It ships in the Android SDK build-tools and is what proves an APK's" \
       "native libraries are stored 16 KB-aligned inside the zip." \
       "    sdkmanager 'build-tools;35.0.0'" \
       "Then set ANDROID_HOME to your SDK root." \
-      "Looked under: ${SDK_ROOT:-<no SDK root known>}/build-tools/*/zipalign"
+      "Looked under: ${shown}/build-tools/*/zipalign"
   fi
-fi
+}
 
-if [[ "${KIND}" == "aab" ]]; then
-  ARCHIVE_CMD="${BUNDLETOOL_CMD[*]}"
-else
-  ARCHIVE_CMD="${ZIPALIGN}"
-fi
+# unzip and llvm-objdump always, then bundletool for an AAB or zipalign for an
+# APK. Sets OBJDUMP, BUNDLETOOL_CMD or ZIPALIGN, and ARCHIVE_CMD: the archive
+# tool as the header and the JSON name it, with the home directory as "~".
+resolve_toolchain() {
+  local part shown
+  command -v unzip >/dev/null 2>&1 || cannot_verify tool-missing "unzip not found on PATH." \
+    "It is needed to read the native libraries out of the archive." \
+    "Debian/Ubuntu: apt-get install unzip    macOS: preinstalled"
 
-# -------------------------------------------------------------------- report --
+  resolve_sdk_root
+  resolve_objdump
+  if [[ "${KIND}" == "aab" ]]; then
+    resolve_bundletool
+    for part in "${BUNDLETOOL_CMD[@]}"; do
+      tilde_path "${part}" shown
+      ARCHIVE_CMD+="${ARCHIVE_CMD:+ }${shown}"
+    done
+  else
+    resolve_zipalign
+    tilde_path "${ZIPALIGN}" ARCHIVE_CMD
+  fi
+  tilde_path "${OBJDUMP}" OBJDUMP_SHOWN
+}
 
-printf '==> artifact : %s\n' "${ARTIFACT}"
-printf '==> objdump  : %s\n' "${OBJDUMP}"
-if [[ "${KIND}" == "aab" ]]; then
-  printf '==> archive  : %s (bundletool)\n' "${BUNDLETOOL_CMD[*]}"
-else
-  printf '==> archive  : %s (zipalign)\n' "${ZIPALIGN}"
-fi
-printf '\n'
+# ================================================================ 5. Checks
 
-# ------------------------------------------------------------------- archive --
+print_header() {
+  printf '==> artifact : %s\n' "${ARTIFACT}"
+  printf '==> objdump  : %s\n' "${OBJDUMP_SHOWN}"
+  if [[ "${KIND}" == "aab" ]]; then
+    printf '==> archive  : %s (bundletool)\n' "${ARCHIVE_CMD}"
+  else
+    printf '==> archive  : %s (zipalign)\n' "${ARCHIVE_CMD}"
+  fi
+  printf '\n'
+}
+
+# ---------------------------------------------------------------- archive --
 # Zip-level alignment, independent of the ELF check below: a badly-linked .so
 # stored with perfect zip alignment still fails. A .so stored compressed is
 # extracted at install, so zip alignment does not apply to it.
@@ -606,11 +709,11 @@ archive_compressed() {
   PASS_MSG="every 64-bit library is 16 KB aligned; archive alignment does not apply (compressed)."
 }
 
-printf '==> Archive alignment\n'
-if [[ "${KIND}" == "aab" ]]; then
+check_archive_aab() {
+  local config native bt_version
   # stderr is dropped on purpose: recent JDKs print a sun.misc.Unsafe
   # deprecation warning from bundletool's bundled protobuf on every call.
-  if ! config="$("${BUNDLETOOL_CMD[@]}" dump config --bundle="${ARTIFACT}" 2>/dev/null)"; then
+  if ! config="$("${BUNDLETOOL_CMD[@]}" dump config --bundle="${ARTIFACT_ARG}" 2>/dev/null)"; then
     cannot_verify archive-unreadable "bundletool could not read ${ARTIFACT}." \
       "Is it really an app bundle? bundletool dump config failed."
   fi
@@ -649,12 +752,17 @@ if [[ "${KIND}" == "aab" ]]; then
       "the bundle is not storing native libraries 16 KB-aligned." \
       "This comes from the Android Gradle Plugin. Upgrade to AGP 8.5.1 or newer."
   fi
-# The compression method of each entry, from the zip's central directory.
-# zipalign skips compressed entries, so its answer says nothing about them.
-elif unzip -Z "${ARTIFACT}" 2>/dev/null \
-    | awk '$9 ~ /^lib\// && /\.so$/ { n++; if ($6 == "stor") s++ } END { exit !(n && !s) }'; then
-  archive_compressed "every lib/**.so entry is compressed" centralDirectory
-else
+}
+
+check_archive_apk() {
+  local zipalign_status line shown
+  # The compression method of each entry, from the zip's central directory.
+  # zipalign skips compressed entries, so its answer says nothing about them.
+  if unzip -Z "${ARTIFACT_ARG}" 2>/dev/null \
+      | awk '$9 ~ /^lib\// && /\.so$/ { n++; if ($6 == "stor") s++ } END { exit !(n && !s) }'; then
+    archive_compressed "every lib/**.so entry is compressed" centralDirectory
+    return 0
+  fi
   # zipalign's status is read on its own, for the same reason objdump's is
   # below: 1 means it checked the archive and found it misaligned, and
   # anything above that means it never got as far as checking. The case that
@@ -662,13 +770,18 @@ else
   # flag at all and exits 2 on the usage error — reading that as "not
   # aligned" announces a failure about an archive nobody measured.
   zipalign_status=0
-  "${ZIPALIGN}" -c -P 16 4 "${ARTIFACT}" >/dev/null 2>&1 || zipalign_status=$?
+  "${ZIPALIGN}" -c -P 16 4 "${ARTIFACT_ARG}" >/dev/null 2>&1 || zipalign_status=$?
   if (( zipalign_status == 0 )); then
     printf '    [ok]   zipalign -c -P 16 4: verification successful\n'
     set_archive zipalign ok "zipalign -c -P 16 4: verification successful"
   elif (( zipalign_status == 1 )); then
     printf '    [FAIL] zipalign reports the APK is not 16 KB aligned\n' >&2
-    "${ZIPALIGN}" -v -c -P 16 4 "${ARTIFACT}" 2>&1 | grep -i 'bad\|fail' >&2 || true
+    # zipalign -v prints entry names, which come from the artifact.
+    { "${ZIPALIGN}" -v -c -P 16 4 "${ARTIFACT_ARG}" 2>&1 | grep -i 'bad\|fail' || true; } \
+      | while IFS= read -r line; do
+          safe_name "${line}" line
+          printf '%s\n' "${line}"
+        done >&2
     printf '\n' >&2
     printf 'FAIL — native libraries are not stored 16 KB-aligned in the zip.\n' >&2
     printf '  This comes from the Android Gradle Plugin. Upgrade to AGP 8.5.1 or newer.\n' >&2
@@ -679,20 +792,27 @@ else
       "native libraries are not stored 16 KB-aligned in the zip." \
       "This comes from the Android Gradle Plugin. Upgrade to AGP 8.5.1 or newer."
   else
+    tilde_path "${ZIPALIGN}" shown
     cannot_verify tool-failed "zipalign could not perform the check (exit ${zipalign_status})." \
       "It returns 1 when it has read the archive and found it misaligned;" \
       "any other status means it never got that far, so nothing was measured." \
       "The usual cause is build-tools older than 35, whose zipalign has no" \
-      "-P flag: ${ZIPALIGN}" \
+      "-P flag: ${shown}" \
       "Install a newer one with: sdkmanager 'build-tools;35.0.0'"
   fi
-fi
-printf '\n'
+}
 
-# ----------------------------------------------------------------------- ELF --
+check_archive() {
+  printf '==> Archive alignment\n'
+  if [[ "${KIND}" == "aab" ]]; then
+    check_archive_aab
+  else
+    check_archive_apk
+  fi
+  printf '\n'
+}
 
-WORK="$(mktemp -d)"
-trap 'rm -rf "${WORK}"' EXIT
+# -------------------------------------------------------------------- ELF --
 
 # Where the libraries live. An APK puts them at lib/<abi>/. An AAB keeps them
 # per module, at <module>/lib/<abi>/ — base/, plus one directory for every
@@ -715,12 +835,23 @@ LIB_PATTERNS=()
 LIB_ROOTS=()
 LIB_LABELS=()
 LIB_MODULES=()
-if [[ "${KIND}" == "aab" ]]; then
+NO_LIBS_HINT=""
+
+list_lib_roots() {
+  local listing modules module
+  if [[ "${KIND}" != "aab" ]]; then
+    LIB_PATTERNS=('lib/*')
+    LIB_ROOTS=('lib')
+    LIB_LABELS=('')
+    LIB_MODULES=('')
+    NO_LIBS_HINT="Expected lib/* inside ${ARTIFACT}."
+    return 0
+  fi
   # The module list comes from the archive's own listing rather than from a
   # '*/lib/*' extraction pattern. unzip's '*' also matches '/', so that
   # pattern would pull in base/assets/lib/... or anything else with a lib/
   # somewhere in its path. BUNDLE-METADATA/ and META-INF/ are not modules.
-  if ! listing="$(unzip -Z1 "${ARTIFACT}" 2>/dev/null)"; then
+  if ! listing="$(unzip -Z1 "${ARTIFACT_ARG}" 2>/dev/null)"; then
     cannot_verify archive-unreadable "unzip could not list the entries of ${ARTIFACT}." \
       "Without the entry list there is no way to know which modules carry" \
       "native libraries, so none of them were measured." \
@@ -748,13 +879,7 @@ if [[ "${KIND}" == "aab" ]]; then
 ${modules}
 EOF
   NO_LIBS_HINT="Expected <module>/lib/<abi>/*.so in at least one module of ${ARTIFACT}."
-else
-  LIB_PATTERNS=('lib/*')
-  LIB_ROOTS=('lib')
-  LIB_LABELS=('')
-  LIB_MODULES=('')
-  NO_LIBS_HINT="Expected lib/* inside ${ARTIFACT}."
-fi
+}
 
 no_native_libraries() {
   cannot_verify no-native-libraries "no native libraries found in the artifact." \
@@ -763,41 +888,61 @@ no_native_libraries() {
     "An app with no native code has nothing for this check to measure."
 }
 
-# Checked before the arrays are expanded: "${empty[@]}" is an unbound-variable
-# error under set -u in the bash 3.2 that macOS ships.
-if (( ${#LIB_ROOTS[@]} == 0 )); then
-  no_native_libraries
-fi
-
-# unzip's status is not discarded. If it refuses even one entry — an
-# unsupported compression method, a truncated archive, a full ${TMPDIR} — the
-# tree below is a SUBSET of the artifact, and measuring a subset while
-# printing PASS is the same green-without-looking answer as measuring
-# nothing. 0 is a clean extraction, 1 is "extracted, with warnings", and 11
-# is "nothing matched the pattern", which the missing-root check just below
-# reports properly.
-unzip_status=0
-unzip -q "${ARTIFACT}" "${LIB_PATTERNS[@]}" -d "${WORK}" >/dev/null 2>&1 || unzip_status=$?
-case "${unzip_status}" in
-  0|1|11) ;;
-  *) cannot_verify archive-unreadable "unzip could not read every native-library entry out of the artifact (exit ${unzip_status})." \
-       "Part of the archive was skipped, so a verdict here would cover some" \
-       "of the native libraries rather than all of them." \
-       "Usual causes: a compression method this unzip does not support, a" \
-       "truncated or corrupt archive, or no space left in \${TMPDIR}." ;;
-esac
-
-for root in "${LIB_ROOTS[@]}"; do
-  if [[ ! -d "${WORK}/${root}" ]]; then
-    if [[ "${KIND}" == "apk" ]]; then
-      no_native_libraries
-    fi
-    # The AAB listing named this module, so its libraries exist; if they did
-    # not come out, the rest of the tree is a subset of the bundle.
-    cannot_verify archive-unreadable "the archive lists ${root}/ but nothing under it was extracted." \
-      "A verdict on the other modules would not cover this one."
+extract_libraries() {
+  local link unzip_status root
+  # Checked before the arrays are expanded: "${empty[@]}" is an unbound-variable
+  # error under set -u in the bash 3.2 that macOS ships.
+  if (( ${#LIB_ROOTS[@]} == 0 )); then
+    no_native_libraries
   fi
-done
+
+  # A symbolic link stored in the archive would be recreated by unzip (Info-ZIP
+  # on Linux does; the macOS one refuses), and objdump would then measure
+  # whatever file on this machine it points at, not anything in the artifact.
+  # The central directory says which entries are links, so they are refused
+  # before anything is extracted.
+  link="$(unzip -Z "${ARTIFACT_ARG}" "${LIB_PATTERNS[@]}" 2>/dev/null \
+    | awk '$1 ~ /^l/ { for (i = 1; i <= 8; i++) sub(/^[^ ]+ +/, ""); print; exit }' || true)"
+  if [[ -n "${link}" ]]; then
+    safe_name "${link}" link
+    cannot_verify archive-symlink "the archive stores a native library path as a symbolic link: ${link}" \
+      "Extracting it would point objdump at a file on this machine instead of" \
+      "one from the artifact, so nothing was extracted or measured."
+  fi
+
+  WORK="$(mktemp -d)"
+
+  # unzip's status is not discarded. If it refuses even one entry — an
+  # unsupported compression method, a truncated archive, a full ${TMPDIR} — the
+  # tree below is a SUBSET of the artifact, and measuring a subset while
+  # printing PASS is the same green-without-looking answer as measuring
+  # nothing. 0 is a clean extraction, 1 is "extracted, with warnings", and 11
+  # is "nothing matched the pattern", which the missing-root check just below
+  # reports properly.
+  unzip_status=0
+  unzip -q "${ARTIFACT_ARG}" "${LIB_PATTERNS[@]}" -d "${WORK}" >/dev/null 2>&1 || unzip_status=$?
+  case "${unzip_status}" in
+    0|1|11) ;;
+    *) cannot_verify archive-unreadable "unzip could not read every native-library entry out of the artifact (exit ${unzip_status})." \
+         "Part of the archive was skipped, so a verdict here would cover some" \
+         "of the native libraries rather than all of them." \
+         "Usual causes: a compression method this unzip does not support, a" \
+         "truncated or corrupt archive, or no space left in \${TMPDIR}." ;;
+  esac
+
+  for root in "${LIB_ROOTS[@]}"; do
+    if [[ ! -d "${WORK}/${root}" ]]; then
+      if [[ "${KIND}" == "apk" ]]; then
+        no_native_libraries
+      fi
+      # The AAB listing named this module, so its libraries exist; if they did
+      # not come out, the rest of the tree is a subset of the bundle.
+      safe_name "${root}" root
+      cannot_verify archive-unreadable "the archive lists ${root}/ but nothing under it was extracted." \
+        "A verdict on the other modules would not cover this one."
+    fi
+  done
+}
 
 fail=0
 abis64=0     # 64-bit ABI directories present in the archive, over all modules
@@ -808,17 +953,20 @@ measured=0   # 64-bit .so files actually read
 # LIB_ROOTS) and $4 the module from LIB_MODULES.
 check_lib_root() {
   local root="$1" label="$2" in_archive="$3" module="$4"
-  local abi_dir abi n in_this_abi so so_name where raw aligns worst token exponent
+  local abi_dir abi n in_this_abi so so_name where raw worst
+  local shown_label shown_abi shown_so
 
+  safe_name "${label}" shown_label
   for abi_dir in "${root}"/*; do
     [[ -d "${abi_dir}" ]] || continue
     abi="$(basename "${abi_dir}")"
+    safe_name "${abi}" shown_abi
 
     # 16 KB pages are a 64-bit feature. Say so out loud — an ABI reported
     # nowhere reads exactly like an ABI that passed.
     if [[ "${abi}" != *64* ]]; then
       n="$(find "${abi_dir}" -name '*.so' | wc -l | tr -d ' ')"
-      printf '    %-14s [SKIP] 32-bit, exempt (%s libs)\n' "${label}${abi}" "${n}"
+      printf '    %-14s [SKIP] 32-bit, exempt (%s libs)\n' "${shown_label}${shown_abi}" "${n}"
       add_abi_dir "${module}" "${abi}" "${in_archive}/${abi}" skip "32-bit" "${n}"
       continue
     fi
@@ -828,6 +976,7 @@ check_lib_root() {
     for so in "${abi_dir}"/*.so; do
       [[ -f "${so}" ]] || continue
       so_name="$(basename "${so}")"
+      safe_name "${so_name}" shown_so
       in_this_abi=$(( in_this_abi + 1 ))
       measured=$(( measured + 1 ))
 
@@ -835,14 +984,11 @@ check_lib_root() {
       # in the bundle, in the same width as the two columns it replaces, so
       # the verdicts still line up.
       if [[ -n "${label}" ]]; then
-        printf -v where '%-53s' "${label}${abi}/${so_name}"
+        printf -v where '%-53s' "${shown_label}${shown_abi}/${shown_so}"
       else
-        printf -v where '%-14s %-38s' "${abi}" "${so_name}"
+        printf -v where '%-14s %-38s' "${shown_abi}" "${shown_so}"
       fi
 
-      # objdump -p prints one 'align 2**N' per program header. Only LOAD
-      # matters; anything below 2**14 breaks on a 16 KB-page device.
-      #
       # objdump's exit status is read on its own, before any parsing. The two
       # cases below look identical in the output — both produce no 'align'
       # tokens — but they are opposite answers:
@@ -854,34 +1000,22 @@ check_lib_root() {
       # Collapsing the second into the first reports a FAIL about a library
       # the tool never managed to look at.
       if ! raw="$("${OBJDUMP}" -p "${so}" 2>/dev/null)"; then
-        cannot_verify tool-failed "${OBJDUMP##*/} could not read ${label}${abi}/${so_name}." \
-          "Command: ${OBJDUMP} -p <${so_name}>" \
+        cannot_verify tool-failed "${OBJDUMP##*/} could not read ${shown_label}${shown_abi}/${shown_so}." \
+          "Command: ${OBJDUMP_SHOWN} -p <${shown_so}>" \
           "Nothing was measured for this library, so the artifact is unproven." \
           "Check that the objdump above runs on this machine, and that the" \
           "artifact is not truncated or corrupt."
       fi
-      aligns="$(printf '%s\n' "${raw}" \
-                  | awk '$1=="LOAD"{for(i=1;i<=NF;i++) if($i=="align") print $(i+1)}')"
+      min_load_align "${raw}" worst
 
-      worst=99
-      while read -r token; do
-        exponent="${token#2\*\*}"
-        [[ "${exponent}" =~ ^[0-9]+$ ]] || continue
-        if (( exponent < worst )); then
-          worst="${exponent}"
-        fi
-      done <<EOF
-${aligns}
-EOF
-
-      if (( worst == 99 )); then
+      if [[ -z "${worst}" ]]; then
         printf '    %s [FAIL] no LOAD segments readable\n' "${where}" >&2
         add_lib "${module}" "${abi}" "${so_name}" "${in_archive}/${abi}/${so_name}" \
           fail "" "no LOAD segments readable"
         add_finding library-no-load error \
           "${in_archive}/${abi}/${so_name}: objdump read the library but found no readable LOAD segments."
         fail=1
-      elif (( worst < 14 )); then
+      elif (( 10#${worst} < 14 )); then
         printf '    %s [FAIL] min align 2**%s\n' "${where}" "${worst}" >&2
         add_lib "${module}" "${abi}" "${so_name}" "${in_archive}/${abi}/${so_name}" \
           fail "${worst}" "min align 2**${worst}, below 2**14"
@@ -900,7 +1034,7 @@ EOF
     # legitimately hold non-library files (wrap.sh, for one), so this shape
     # does occur.
     if (( in_this_abi == 0 )); then
-      printf '    %-14s [none] directory present but holds no .so\n' "${label}${abi}" >&2
+      printf '    %-14s [none] directory present but holds no .so\n' "${shown_label}${shown_abi}" >&2
       add_abi_dir "${module}" "${abi}" "${in_archive}/${abi}" none \
         "directory present but holds no .so" 0
       add_finding abi-without-libraries warning \
@@ -909,31 +1043,36 @@ EOF
   done
 }
 
-printf '==> ELF LOAD segment alignment (must be >= 2**14)\n'
-i=0
-while (( i < ${#LIB_ROOTS[@]} )); do
-  check_lib_root "${WORK}/${LIB_ROOTS[i]}" "${LIB_LABELS[i]}" "${LIB_ROOTS[i]}" "${LIB_MODULES[i]}"
-  i=$(( i + 1 ))
-done
+check_elf() {
+  local i=0
+  list_lib_roots
+  extract_libraries
+  printf '==> ELF LOAD segment alignment (must be >= 2**14)\n'
+  while (( i < ${#LIB_ROOTS[@]} )); do
+    check_lib_root "${WORK}/${LIB_ROOTS[i]}" "${LIB_LABELS[i]}" "${LIB_ROOTS[i]}" "${LIB_MODULES[i]}"
+    i=$(( i + 1 ))
+  done
+  printf '\n'
+}
 
-printf '\n'
-if (( abis64 == 0 )); then
-  cannot_verify 32-bit-only "the artifact contains no 64-bit ABI, so there is nothing to check." \
-    "16 KB pages only apply to arm64-v8a and x86_64." \
-    "A 32-bit-only build is not proof of anything about the 64-bit one."
-fi
-# A 64-bit directory that yielded no library leaves the run with a verdict on
-# nothing. Reporting PASS here would be the exact failure this tool exists to
-# refuse: a green result from an artifact that was never measured.
-if (( measured == 0 )); then
-  cannot_verify nothing-measured "no 64-bit library was read, so nothing was measured." \
-    "The artifact has a 64-bit ABI directory, but it contains no .so files." \
-    "Either this is not the artifact you meant to check, or its 64-bit" \
-    "native code is missing. Neither is evidence of alignment."
-fi
-if (( fail )); then
-  printf 'FAIL — at least one 64-bit library is not 16 KB aligned.\n' >&2
-  cat >&2 <<'EOF'
+report_verdict() {
+  if (( abis64 == 0 )); then
+    cannot_verify 32-bit-only "the artifact contains no 64-bit ABI, so there is nothing to check." \
+      "16 KB pages only apply to arm64-v8a and x86_64." \
+      "A 32-bit-only build is not proof of anything about the 64-bit one."
+  fi
+  # A 64-bit directory that yielded no library leaves the run with a verdict on
+  # nothing. Reporting PASS here would be the exact failure this tool exists to
+  # refuse: a green result from an artifact that was never measured.
+  if (( measured == 0 )); then
+    cannot_verify nothing-measured "no 64-bit library was read, so nothing was measured." \
+      "The artifact has a 64-bit ABI directory, but it contains no .so files." \
+      "Either this is not the artifact you meant to check, or its 64-bit" \
+      "native code is missing. Neither is evidence of alignment."
+  fi
+  if (( fail )); then
+    printf 'FAIL — at least one 64-bit library is not 16 KB aligned.\n' >&2
+    cat >&2 <<'EOF'
   Google Play: from 1 February 2027, updates of apps that target Android 15
   (API 35) or higher cannot be released unless they support 16 KB memory pages.
   https://developer.android.com/guide/practices/page-sizes#google-play-compatibility-requirement
@@ -949,9 +1088,39 @@ if (( fail )); then
   that owns the .so named above and upgrade it to a release that ships
   16 KB-aligned libraries, or drop it.
 EOF
-  finish unaligned "${EXIT_UNALIGNED}" \
-    "at least one 64-bit library is not 16 KB aligned." \
-    "A failure is usually a prebuilt .so shipped inside a dependency, built with an older NDK; upgrade or drop the dependency that owns it."
-fi
-printf 'PASS — %s\n' "${PASS_MSG}"
-finish aligned "${EXIT_ALIGNED}" ""
+    finish unaligned "${EXIT_UNALIGNED}" \
+      "at least one 64-bit library is not 16 KB aligned." \
+      "A failure is usually a prebuilt .so shipped inside a dependency, built with an older NDK; upgrade or drop the dependency that owns it."
+  fi
+  printf 'PASS — %s\n' "${PASS_MSG}"
+  finish aligned "${EXIT_ALIGNED}" ""
+}
+
+# ================================================================== 6. main
+
+main() {
+  # Under set -e a command that fails where the script does not expect it
+  # stops the run with that command's status, usually 1, which reads as "not
+  # aligned" about an artifact nothing finished measuring. The EXIT trap turns
+  # any exit that did not come through finish() into a 2, with the JSON object
+  # when one was asked for, and removes the temporary directory.
+  trap 'FAILED_COMMAND="${BASH_COMMAND}"' ERR
+  trap 'EXIT_STATUS=$?
+    [[ -z "${WORK}" ]] || rm -rf "${WORK}"
+    if (( EXIT_STATUS != 0 )) && [[ -z "${FINISHED}" ]]; then
+      cannot_verify unexpected-failure \
+        "a command failed unexpectedly (exit ${EXIT_STATUS}): ${FAILED_COMMAND:-unknown}" \
+        "The run stopped before it reached a verdict, so nothing was measured." \
+        "If the message above the CANNOT VERIFY line does not explain it," \
+        "please report it as a bug."
+    fi' EXIT
+  scan_format "$@"
+  parse_options "$@"
+  resolve_toolchain
+  print_header
+  check_archive
+  check_elf
+  report_verdict
+}
+
+main "$@"
